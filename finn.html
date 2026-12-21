@@ -227,6 +227,13 @@
   #loginScreen .lerr{color:var(--bad);font-size:14px;min-height:18px}
   .note{padding:10px 12px;border-radius:9px;font-size:14px}
   .note.bad{background:var(--bad-soft);color:var(--bad)}
+  .reqlist{display:flex;flex-direction:column;gap:6px;max-height:190px;overflow:auto}
+  .reqlist button{display:flex;gap:10px;align-items:center;text-align:left;border:1px solid var(--line);background:var(--panel);border-radius:9px;padding:7px 10px;color:var(--ink);cursor:pointer}
+  .reqlist button:hover{border-color:var(--accent)}
+  .reqlist .nm{font-weight:600}
+  .reqlist .st{margin-left:auto;font-size:12px;color:var(--muted);white-space:nowrap}
+  .reqlist .st.no{color:var(--bad)} .reqlist .st.ordered,.reqlist .st.done{color:var(--ok)}
+  .reqidle{font-size:13.5px;color:var(--muted);margin-top:14px}
   .note.ok{background:var(--ok-soft);color:var(--ok)}
   .note.warn{background:var(--warn-soft);color:var(--warn)}
   .chips{display:flex;flex-wrap:wrap;gap:8px}
@@ -290,6 +297,7 @@
             <button type="button" data-mode="return" aria-pressed="false">Quick return</button>
           </div>
           <div class="modehint" id="modeHint"></div>
+          <div class="reqidle">A resident asked for something we don’t have? <button class="btn sm" id="reqBtnIdle" type="button">Request it</button></div>
         </div>
       </div>
 
@@ -316,6 +324,7 @@
 
         <div class="card panel">
           <h3>Check something out <span class="spacer"></span>
+            <button class="btn sm" id="reqBtn" type="button" style="text-transform:none;letter-spacing:0;font-weight:600">Request something we don’t have</button>
             <input type="search" id="itemSearch" placeholder="Filter items…" style="text-transform:none;letter-spacing:0;font-weight:400;width:200px;font-size:14px;padding:6px 10px">
           </h3>
           <div class="grid" id="itemGrid"></div>
@@ -638,6 +647,7 @@ const SHEET_API_KEY = "9wkvkWngEO7D1ztoMUAjGjLk"; // must match KEY in the Apps 
     items: new Map(), people: new Map(), open: [], hist: [], broken: new Map(),
     settings: { overdueHours: 24 },
     live: { items: false, people: false, open: false, hist: false, settings: false },
+    requests: [],
     tab: "station", mode: "normal", cur: null, lastActivity: Date.now(),
     names: new Map(), namePending: new Set(),
     events: [], mcp: null, isOwner: false,
@@ -1182,6 +1192,88 @@ const SHEET_API_KEY = "9wkvkWngEO7D1ztoMUAjGjLk"; // must match KEY in the Apps 
       });
     } catch (e) { console.warn("event not queued", e); }
   }
+
+  // ---------- requests: something a resident asked for that the desk doesn't have ----------
+  // Saved as requests/<id>; the RD sees them on Program Manager (Front desk → Requests) and marks what happens.
+  const reqKey = (s) => String(s || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").replace(/(\w{3,})s\b/g, "$1").trim();
+  const REQ_STATUS = { new: "Sent to the RD", ordered: "RD: getting it", done: "RD: got it", no: "RD: not getting it" };
+  function requestGroups() {
+    const g = new Map(), since = Date.now() - 60 * 864e5;
+    for (const r of S.requests || []) {
+      if (!r.item || (r.at || 0) < since) continue;
+      const k = reqKey(r.item); if (!k) continue;
+      const x = g.get(k) || { name: r.item, n: 0, last: 0, status: "", newer: false };
+      x.n++; if ((r.at || 0) >= x.last) { x.last = r.at || 0; x.name = r.item; x.status = r.status || "new"; }
+      if ((r.status || "new") === "new") x.newer = true;
+      g.set(k, x);
+    }
+    return [...g.values()].map(x => ({ ...x, status: x.newer ? "new" : x.status })).sort((a, b) => b.last - a.last);
+  }
+  function requestItem(person) {
+    if (!writable()) return;
+    freshenShifts();
+    const pi = person ? info(person.key) : {};
+    const who = person ? (pi.name || personName(person.key) || "") : "";
+    let qty = 1;
+    const groups = requestGroups();
+    openModal({
+      title: "Request something we don’t have",
+      html: `<div>For when a resident asks for something the desk doesn’t have, or doesn’t have enough of. It goes to the RD on Program Manager.</div>
+        <label class="f">What did they ask for?<input type="text" id="rqItem" maxlength="80" placeholder="e.g. Waffle maker, extension cord" autocomplete="off"></label>
+        <div class="note warn" id="rqHave" hidden></div>
+        <div class="qtyrow"><b>How many?</b>
+          <div class="stepper"><button type="button" data-step="-1" aria-label="One fewer">−</button><input type="number" id="rqQty" value="1" min="1" max="50" inputmode="numeric"><button type="button" data-step="1" aria-label="One more">+</button></div></div>
+        <div class="formgrid">
+          <label class="f">Who asked (optional)<input type="text" id="rqWho" maxlength="80" autocomplete="off" value="${esc(who)}"></label>
+          <label class="f">Room (optional)<input type="text" id="rqRoom" maxlength="40" autocomplete="off" value="${esc(pi.room || "")}"></label>
+          <label class="f wide">Anything the RD should know? (optional)<input type="text" id="rqNote" maxlength="200" placeholder="e.g. For a floor movie night on Friday" autocomplete="off"></label>
+        </div>
+        <div class="note bad" id="rqErr" hidden>Type what they asked for.</div>
+        <div style="font-size:13px">Logged by: <b>${esc(loggedBy(onShiftName(), S.me) || "—")}</b></div>
+        ${groups.length ? `<div><div style="font-size:13px;color:var(--muted);margin-bottom:6px">Already asked for lately. Click one if it’s the same thing:</div>
+          <div class="reqlist">${groups.slice(0, 12).map(g => `<button type="button" data-rqpick="${esc(g.name)}"><span class="nm">${esc(g.name)}</span><span class="muted" style="font-size:12.5px">asked ${g.n === 1 ? "once" : g.n + " times"}</span><span class="st ${esc(g.status)}">${esc(REQ_STATUS[g.status] || "")}</span></button>`).join("")}</div></div>` : ""}`,
+      onOpen: (m) => {
+        const itemIn = m.querySelector("#rqItem"), have = m.querySelector("#rqHave"), qIn = m.querySelector("#rqQty");
+        const hint = () => {
+          const k = reqKey(itemIn.value);
+          const it = k.length >= 3 ? [...S.items.values()].find(i => reqKey(i.name) === k) : null;
+          if (!it) { have.hidden = true; return; }
+          const avail = Math.max(0, usableQty(it) - (outCountMap().get(it.id) || 0));
+          have.hidden = false;
+          have.textContent = avail ? `The desk has ${it.name}: ${avail} of ${it.qty} available now. You can check one out instead, or send this if they need more.` : `The desk has ${it.name}, but none are available right now (${it.qty} owned). Send this if we should get more.`;
+        };
+        itemIn.addEventListener("input", () => { m.querySelector("#rqErr").hidden = true; hint(); });
+        const setQ = (v) => { qty = Math.max(1, Math.min(50, parseInt(v, 10) || 1)); qIn.value = qty; m.querySelector('[data-step="-1"]').disabled = qty <= 1; };
+        m.querySelectorAll("[data-step]").forEach(b => b.addEventListener("click", () => setQ(qty + Number(b.dataset.step))));
+        qIn.addEventListener("change", () => setQ(qIn.value));
+        setQ(1);
+        m.querySelectorAll("[data-rqpick]").forEach(b => b.addEventListener("click", () => { itemIn.value = b.dataset.rqpick; hint(); qIn.focus(); }));
+        setTimeout(() => itemIn.focus(), 20);
+      },
+      actions: [
+        { label: "Cancel" },
+        { label: "Send to the RD", kind: "primary", onClick: async (m) => {
+          const item = m.querySelector("#rqItem").value.trim().replace(/\s+/g, " ").slice(0, 80);
+          if (!item) { m.querySelector("#rqErr").hidden = false; m.querySelector("#rqItem").focus(); return false; }
+          const q = Math.max(1, Math.min(50, parseInt(m.querySelector("#rqQty").value, 10) || 1));
+          const rec = { item, qty: q, note: m.querySelector("#rqNote").value.trim().slice(0, 200),
+            personName: m.querySelector("#rqWho").value.trim().slice(0, 80), room: m.querySelector("#rqRoom").value.trim().slice(0, 40),
+            personKey: person && m.querySelector("#rqWho").value.trim() === who ? person.key : "",
+            at: Date.now(), by: S.me || null, onShift: onShiftName(), loggedBy: loggedBy(onShiftName(), S.me) || "", status: "new" };
+          const ref = S.db.collection("requests").doc();
+          setTimeout(async () => {
+            try {
+              await write(() => ref.set(rec));
+              logEvent("request", { itemName: item, qty: q, personKey: rec.personKey, personName: rec.personName, room: rec.room }, rec.note ? { note: rec.note } : {});
+              toast(`Sent to the RD: ${item}${q > 1 ? " ×" + q : ""}`, { undo: async () => { await ref.delete(); } });
+            } catch (e) {}
+          }, 0);
+        } },
+      ],
+    });
+  }
+  $("#reqBtn").addEventListener("click", () => requestItem(S.cur));
+  $("#reqBtnIdle").addEventListener("click", () => requestItem(null));
 
   // ---------- checkout / return ----------
   const DEFAULT_COLLATERAL = ["Student ID card", "Driver's license", "Room key"];
@@ -2329,7 +2421,7 @@ const SHEET_API_KEY = "9wkvkWngEO7D1ztoMUAjGjLk"; // must match KEY in the Apps 
   const LOG_HEAD = ["Date & time", "Action", "Item", "Category", "Collateral", "Student", "Room", "Email", "Phone", "Card ID", "Logged by", "Time out", "Ref"];
   const OUT_HEAD = ["Item", "Category", "Collateral", "Student", "Room", "Email", "Phone", "Card ID", "Out since", "Logged by", "Overdue"];
   const HEAD_V = 4;
-  const ACTION = { out: "Checked out", in: "Returned", out_undo: "Checkout canceled (undo)", in_undo: "Return undone" };
+  const ACTION = { out: "Checked out", in: "Returned", out_undo: "Checkout canceled (undo)", in_undo: "Return undone", request: "Requested (we don’t have it)" };
   const holder = "tab-" + Math.random().toString(36).slice(2, 10);
   let syncTimer = null, syncing = false;
 
@@ -3239,6 +3331,7 @@ const SHEET_API_KEY = "9wkvkWngEO7D1ztoMUAjGjLk"; // must match KEY in the Apps 
     listen(db.collection("broken"), "broken", (snap) => {
       S.broken = new Map(docsToRows(snap).filter(b => b.status !== "replaced" && b.status !== "undone").map(b => [b.id, b]));
     });
+    db.collection("requests").onSnapshot((snap) => { S.requests = docsToRows(snap); }, (err) => console.warn("requests", err));
     listen(db.collection("checkouts").where("open", "==", true), "open", (snap) => {
       S.open = docsToRows(snap);
     });
